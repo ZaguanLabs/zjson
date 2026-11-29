@@ -175,3 +175,50 @@ choice when all members are needed.
 The complete distributions are in
 [performance-review.tsv](results/2026-09-17-performance-review.tsv). These are
 local microbenchmarks from the zcoder integration workload, not threshold tests.
+
+## Peak memory for a single Pointer lookup
+
+The Podex fixture looks up `/id` in an object with a two-byte ID and an ASCII
+string sibling. Both modes load the library and construct the same document.
+Lookup also verifies that the result is the string `ok`.
+
+Each cell below is the median peak RSS in KiB across three fresh processes on
+Linux x86-64 under `LC_ALL=C.UTF-8`. GNU time measured the whole process.
+The baseline is zjson 0.2.1 at `acf233b`. The final column subtracts the
+updated build-only median from the updated lookup median. Small differences
+around zero reflect process-to-process variation.
+
+| Shell | Sibling | ID position | Baseline build | Baseline lookup | Updated build | Updated lookup | Added KiB |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Zsh 5.9.2 | 0 B | first | 3,612 | 3,572 | 3,820 | 3,664 | -156 |
+| Zsh 5.9.2 | 0 B | last | 3,804 | 3,740 | 3,764 | 3,828 | 64 |
+| Zsh 5.9.2 | 256 KiB | first | 4,496 | 29,100 | 4,284 | 8,280 | 3,996 |
+| Zsh 5.9.2 | 256 KiB | last | 4,040 | 29,020 | 4,380 | 8,304 | 3,924 |
+| Zsh 5.9.2 | 1 MiB | first | 6,724 | 106,076 | 6,636 | 13,616 | 6,980 |
+| Zsh 5.9.2 | 1 MiB | last | 6,700 | 105,856 | 6,428 | 13,720 | 7,292 |
+| psh 1.0.0-rc4 | 0 B | first | 3,896 | 3,896 | 3,920 | 3,856 | -64 |
+| psh 1.0.0-rc4 | 0 B | last | 4,080 | 3,856 | 3,856 | 3,980 | 124 |
+| psh 1.0.0-rc4 | 256 KiB | first | 4,688 | 29,128 | 4,844 | 8,560 | 3,716 |
+| psh 1.0.0-rc4 | 256 KiB | last | 4,644 | 28,936 | 4,772 | 8,484 | 3,712 |
+| psh 1.0.0-rc4 | 1 MiB | first | 6,764 | 105,080 | 6,928 | 13,516 | 6,588 |
+| psh 1.0.0-rc4 | 1 MiB | last | 6,936 | 104,920 | 6,568 | 13,540 | 6,972 |
+
+For the 1 MiB sibling, both shells stayed below the target of 16,384 KiB
+above build-only in either field order. The lookup holds the source and uses a
+32 KiB byte window backed by a scalar cache. Ordinary runs in skipped strings
+can pass through the cache without expanding into a shell array.
+
+To reproduce one set of measurements, run the following loop from the project
+root. Set `ZJSON_BENCH_ROOT` to a baseline checkout to measure a different
+library with the same fixture. Repeat the loop for additional samples.
+
+```sh
+for bytes in 0 262144 1048576; do
+  for order in id-first id-last; do
+    for mode in build lookup; do
+      LC_ALL=C.UTF-8 /usr/bin/time -f "$bytes $order $mode %M KiB" \
+        zsh -f benchmarks/lookup-memory.zsh "$bytes" "$order" "$mode"
+    done
+  done
+done
+```

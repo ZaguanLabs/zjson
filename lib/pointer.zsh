@@ -31,6 +31,169 @@ _zjson_parse_pointer() {
   done
 }
 
+# Read a byte window into the caller's chunk. Zsh scalar subscripts walk the
+# prefix, even in byte mode. Cache a larger source slice so successive small
+# windows do not each walk the entire document.
+_zjson_read_window() {
+  local -i first=$1 last=$(( $1 + _zjson_window_size - 1 + ${2:-0} ))
+  if (( first <= _zjson_page_base || (last > _zjson_page_end && _zjson_page_end < ZJSON_LEN) )); then
+    _zjson_page_base=$(( first - 1 ))
+    _zjson_page="${ZJSON_SOURCE[first,_zjson_page_base+16*_zjson_window_size+3]}"
+    _zjson_page_end=$(( _zjson_page_base + ${#_zjson_page} ))
+  fi
+  chunk="${_zjson_page[first-_zjson_page_base,last-_zjson_page_base]}"
+}
+
+# ZJSON_CHARS[1] corresponds to source byte _zjson_window_base + 1.
+_zjson_load_window() {
+  local chunk
+  _zjson_read_window "$1"
+  _zjson_window_base=$(( $1 - 1 ))
+  ZJSON_CHARS=( "${(@s::)chunk}" )
+}
+
+# Validate UTF-8 before tokenization to preserve diagnostic precedence. Extend
+# each block by at most three continuation bytes so a valid unit stays intact.
+_zjson_validate_windows() {
+  local -i start=1 count
+  local chunk
+  while (( start <= ZJSON_LEN )); do
+    _zjson_read_window "$start" 3
+    count=$_zjson_window_size
+    while (( count < ${#chunk} )) && [[ ${chunk[count+1]} == [$'\x80'-$'\xbf'] ]]; do
+      (( ++count ))
+    done
+    if ! _zjson_utf8_validate "${chunk[1,count]}"; then
+      (( _zjson_utf8_error += start - 1 ))
+      _zjson_fail invalid_utf8 "invalid UTF-8 in JSON input" "$_zjson_utf8_error"
+      return 1
+    fi
+    (( start += count ))
+  done
+  return 0
+}
+
+# Search locally first. Across a boundary, scan scalar blocks and expand only
+# the block containing the match. boundary is an absolute byte offset.
+_zjson_window_find() {
+  local -i index=$(( ZJSON_POS - _zjson_window_base ))
+  index=${ZJSON_CHARS[(ib:index:)${~1}]}
+  boundary=$(( _zjson_window_base + index ))
+  (( index <= ${#ZJSON_CHARS} )) && return 0
+  local chunk
+  while (( boundary <= ZJSON_LEN )); do
+    _zjson_window_base=$(( boundary - 1 ))
+    _zjson_read_window "$boundary"
+    if [[ $chunk == *${~1}* ]]; then
+      ZJSON_CHARS=( "${(@s::)chunk}" )
+      index=${ZJSON_CHARS[(i)${~1}]}
+      boundary=$(( _zjson_window_base + index ))
+      return 0
+    fi
+    (( boundary += ${#chunk} ))
+  done
+  _zjson_window_base=$ZJSON_LEN
+  ZJSON_CHARS=()
+}
+
+# Return a run ending just before boundary, including runs across windows.
+_zjson_window_run() {
+  if (( ZJSON_POS > _zjson_window_base )); then
+    REPLY="${(j::)ZJSON_CHARS[ZJSON_POS-_zjson_window_base,boundary-_zjson_window_base-1]}"
+  else
+    REPLY="${ZJSON_SOURCE[ZJSON_POS,boundary-1]}"
+  fi
+}
+
+# Decode a validated fragment with the normal string scanner. Dynamic locals
+# give it a complete, bounded token with its own cursor and closing quote.
+_zjson_decode_fragment() {
+  local -a ZJSON_CHARS=( "${(@s::)1}" '"' )
+  local -i ZJSON_POS=1 ZJSON_LEN=${#ZJSON_CHARS}
+  local ZJSON_TOKEN_VALUE ZJSON_TOKEN_TYPE
+  _zjson_scan_string || return 1
+  REPLY="$ZJSON_TOKEN_VALUE"
+}
+
+# The opening quote was consumed. Find the closing quote and decode on request.
+_zjson_window_string() {
+  setopt localoptions extendedglob
+  local -i keep=$1 boundary index end
+  local special=$'["\\\\\0-\37]'
+  local unit=$'([^"\\\\\0-\37]|\\\\(["\\\\/bfnrt]|u[0-9a-fA-F](#c4)))'
+  local ch chunk fragment low REPLY
+  local -a match mbegin mend pieces=()
+  while (( ZJSON_POS <= ZJSON_LEN )); do
+    _zjson_window_find "$special"
+    if (( keep && boundary > ZJSON_POS )); then
+      _zjson_window_run
+      pieces+=( "$REPLY" )
+    fi
+    ZJSON_POS=$boundary
+    (( ZJSON_POS <= ZJSON_LEN )) || break
+    index=$(( boundary - _zjson_window_base ))
+    ch="${ZJSON_CHARS[index]}"
+    if [[ $ch == '"' ]]; then
+      (( ++ZJSON_POS ))
+      ZJSON_TOKEN_TYPE=string
+      ZJSON_TOKEN_VALUE="${(j::)pieces}"
+      return 0
+    fi
+    [[ $ch == '\' ]] || { _zjson_fail unescaped_control "unescaped JSON control character" "$boundary"; return 1; }
+
+    # Give the first escape room for all six bytes of a Unicode escape.
+    if (( index + 5 > ${#ZJSON_CHARS} && _zjson_window_base + ${#ZJSON_CHARS} < ZJSON_LEN )); then
+      _zjson_load_window "$boundary"
+      index=1
+    fi
+    # Consume complete escapes and ordinary bytes together. The 512-byte
+    # cap bounds the repeated glob's stack even on escape-heavy strings.
+    chunk="${(j::)ZJSON_CHARS[index,index+511]}"
+    if [[ $chunk != (#b)(${~unit}##)* ]]; then
+      if (( boundary == ZJSON_LEN )); then
+        _zjson_fail unterminated_escape "unterminated JSON escape" "$(( boundary + 1 ))"
+      elif [[ ${ZJSON_CHARS[index+1]} == u ]]; then
+        _zjson_fail invalid_unicode_escape "invalid JSON unicode escape" "$(( boundary + 2 ))"
+      else
+        _zjson_fail invalid_escape "invalid JSON escape" "$(( boundary + 1 ))"
+      fi
+      return 1
+    fi
+    end=$(( boundary + mend[1] - 1 ))
+    if (( keep )); then
+      fragment="$match[1]"
+      # A split between UTF-16 surrogate escapes would decode them separately.
+      if [[ $fragment == *'\u'[dD][89aAbB][0-9a-fA-F][0-9a-fA-F] ]]; then
+        low="${ZJSON_SOURCE[end+1,end+6]}"
+        if [[ $low == '\u'[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F] ]]; then
+          fragment+="$low"
+          (( end += 6 ))
+        fi
+      fi
+      _zjson_decode_fragment "$fragment" || return 1
+      pieces+=( "$REPLY" )
+    fi
+    ZJSON_POS=$(( end + 1 ))
+    # A paired low surrogate may have extended the fragment past this window.
+    if (( ZJSON_POS > _zjson_window_base + ${#ZJSON_CHARS} + 1 && ZJSON_POS <= ZJSON_LEN )); then
+      _zjson_load_window "$ZJSON_POS"
+    fi
+  done
+  _zjson_fail unterminated_string "unterminated JSON string" "$(( ZJSON_LEN + 1 ))"
+}
+
+# The windowed tokenizer validates strings on the first pass. Decode only
+# keys on the requested path and the selected string, using the same scanner.
+_zjson_decode_lookup_string() {
+  emulate -L zsh
+  setopt nomultibyte
+  ZJSON_POS=$(( ZJSON_TOKEN_START + 1 ))
+  if (( ZJSON_POS <= _zjson_window_base )); then
+    _zjson_load_window "$ZJSON_POS"
+  fi
+  _zjson_window_string 1
+}
+
 # Walk only the requested branch; consume and validate every other value.
 # The _zjson_lookup_* locals belong to zjson_get and are shared intentionally
 # through Zsh dynamic scope. Resolution errors are deferred until JSON is valid.
@@ -40,6 +203,9 @@ _zjson_lookup_value() {
   local -i step=$1 start=$ZJSON_TOKEN_START index=0 matches=0 eligible=1
   local part="${_zjson_pointer_parts[step]}" key="" kind="$ZJSON_TOKEN_TYPE" REPLY=""
   if (( step > ${#_zjson_pointer_parts} )); then
+    if (( _zjson_window_size )) && [[ "$kind" == string ]]; then
+      _zjson_decode_lookup_string || return 1
+    fi
     _zjson_read_value || return 1
     _zjson_lookup_result="$REPLY"
     _zjson_lookup_type="$kind"
@@ -57,6 +223,9 @@ _zjson_lookup_value() {
       zjson_next || return 1
       while [[ "$ZJSON_TOKEN_TYPE" != '}' ]]; do
         [[ "$ZJSON_TOKEN_TYPE" == string ]] || { _zjson_fail expected_key "expected object key"; return 1; }
+        if (( _zjson_window_size )); then
+          _zjson_decode_lookup_string || return 1
+        fi
         key="$ZJSON_TOKEN_VALUE"
         zjson_next || return 1
         [[ "$ZJSON_TOKEN_TYPE" == ':' ]] || { _zjson_fail expected_colon "expected colon"; return 1; }
@@ -143,7 +312,24 @@ zjson_get() {
   local -i _zjson_lookup_offset=0 _zjson_depth=0
   (( $# == 2 )) || { _zjson_fail usage "expected JSON and JSON Pointer arguments" 0 2; return 2; }
   _zjson_parse_pointer "$2" || return 2
-  zjson_begin "$1" || return 1
+  setopt nomultibyte
+  local -i _zjson_window_size=32768 _zjson_window_base=0 _zjson_previous_end=0
+  local _zjson_page=""
+  local -i _zjson_page_base=0 _zjson_page_end=0
+  if (( ${#1} <= _zjson_window_size )); then
+    _zjson_window_size=0
+    zjson_begin "$1" || return 1
+  else
+    # Only a complete byte array belongs in public tokenizer state. A
+    # partial window goes out of scope on success and on every error path.
+    _zjson_reset_tokenizer
+    local -a ZJSON_CHARS=()
+    ZJSON_SOURCE="$1"
+    ZJSON_LEN=${#1}
+    _zjson_validate_windows || return 1
+    _zjson_load_window 1
+    zjson_next || return 1
+  fi
   _zjson_lookup_value 1 || return 1
   [[ "$ZJSON_TOKEN_TYPE" == eof ]] || { _zjson_fail trailing_content "trailing content after JSON value"; return 1; }
   if [[ -n "$_zjson_lookup_code" ]]; then

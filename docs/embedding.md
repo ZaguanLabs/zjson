@@ -54,8 +54,9 @@ The scope localizes these variables using Zsh dynamic scope:
 
 `ZJSON_CHARS` is not copied on scope entry. The scope records the tokenizer
 generation and the original source text; if a callback calls `zjson_begin`,
-the outer byte array is rebuilt from that source when the callback returns or
-unwinds. Callbacks that do not start another parser therefore avoid an
+an active outer byte array is rebuilt from that source when the callback returns
+or unwinds. If a whole-document operation already released the outer byte array,
+scope exit restores the empty array. Callbacks that do not start another parser therefore avoid an
 O(document-size) array copy.
 
 Locals automatically restore the outer values on normal return, nonzero status,

@@ -7,6 +7,8 @@ typeset -g ZJSON_SOURCE="" ZJSON_TOKEN_TYPE="" ZJSON_TOKEN_VALUE="" ZJSON_ERROR=
 typeset -ga ZJSON_CHARS=() ZJSON_ARRAY=() ZJSON_ARRAY_TYPES=() ZJSON_OBJECT_KEYS=() ZJSON_OBJECT_DUPLICATE_KEYS=()
 typeset -gA ZJSON_OBJECT=() ZJSON_OBJECT_TYPES=()
 typeset -gi ZJSON_POS=1 ZJSON_LEN=0 ZJSON_TOKEN_START=1 _zjson_begin_generation=0
+# zjson_get shadows these defaults for bounded lookup on large documents.
+typeset -gi _zjson_window_size=0 _zjson_window_base=0
 typeset -g ZJSON_ERROR_CODE="" ZJSON_TYPE=""
 typeset -gi ZJSON_ERROR_OFFSET=0 ZJSON_ERROR_LINE=0 ZJSON_ERROR_COLUMN=0
 
@@ -95,9 +97,7 @@ zjson_quote() {
   REPLY="\"${output}\""
 }
 
-zjson_begin() {
-  emulate -L zsh
-  setopt nomultibyte
+_zjson_reset_tokenizer() {
   (( ++_zjson_begin_generation ))
   ZJSON_ERROR=""
   ZJSON_ERROR_CODE=""
@@ -109,23 +109,20 @@ zjson_begin() {
   ZJSON_POS=1
   ZJSON_LEN=0
   ZJSON_TOKEN_START=1
+}
+
+zjson_begin() {
+  emulate -L zsh
+  setopt nomultibyte
+  _zjson_reset_tokenizer
   (( $# == 1 )) || { _zjson_fail usage "expected one JSON argument" 0 2; return 2; }
   local REPLY=""
   ZJSON_SOURCE="$1"
   _zjson_utf8_validate "$1" || { _zjson_fail invalid_utf8 "invalid UTF-8 in JSON input" "$_zjson_utf8_error"; return 1; }
-  # Tokenize over a byte array: Zsh scalar subscripting with multibyte enabled
-  # walks the string from its start on every access. Array indexing and pattern
-  # searches over the array run at C speed.
   if [[ -n "$1" ]]; then
     ZJSON_CHARS=("${(@s::)1}")
-  else
-    ZJSON_CHARS=()
   fi
-  ZJSON_POS=1
   ZJSON_LEN=${#ZJSON_CHARS}
-  ZJSON_TOKEN_TYPE=""
-  ZJSON_TOKEN_VALUE=""
-  ZJSON_ERROR=""
   zjson_next
 }
 
@@ -284,14 +281,20 @@ _zjson_scan_string_slow() {
 zjson_next() {
   emulate -L zsh
   setopt nomultibyte
-  local ch="" value="" whitespace=$' \t\r\n'
+  local REPLY="" ch="" value="" whitespace=$' \t\r\n'
   local -i boundary
   setopt extendedglob
 
   [[ -z "$ZJSON_ERROR" ]] || return 1
 
   # First non-whitespace character at or after ZJSON_POS, located in C.
-  ZJSON_POS=${ZJSON_CHARS[(ib:ZJSON_POS:)[^${whitespace}]]}
+  if (( _zjson_window_size )); then
+    _zjson_previous_end=$(( ZJSON_POS - 1 ))
+    _zjson_window_find "[^${whitespace}]"
+    ZJSON_POS=$boundary
+  else
+    ZJSON_POS=${ZJSON_CHARS[(ib:ZJSON_POS:)[^${whitespace}]]}
+  fi
   ZJSON_TOKEN_START=$ZJSON_POS
   if (( ZJSON_POS > ZJSON_LEN )); then
     ZJSON_TOKEN_TYPE="eof"
@@ -299,7 +302,7 @@ zjson_next() {
     return 0
   fi
 
-  ch="${ZJSON_CHARS[ZJSON_POS]}"
+  ch="${ZJSON_CHARS[ZJSON_POS-_zjson_window_base]}"
   case "$ch" in
     '{'|'}'|'['|']'|':'|',')
       ZJSON_TOKEN_TYPE="$ch"
@@ -309,11 +312,21 @@ zjson_next() {
       ;;
     '"')
       (( ZJSON_POS++ ))
-      _zjson_scan_string
+      if (( _zjson_window_size )); then
+        _zjson_window_string 0
+      else
+        _zjson_scan_string
+      fi
       ;;
     -|[0-9])
-      boundary=${ZJSON_CHARS[(ib:ZJSON_POS:)[^0-9eE+.-]]}
-      value="${(j::)ZJSON_CHARS[ZJSON_POS,boundary-1]}"
+      if (( _zjson_window_size )); then
+        _zjson_window_find '[^0-9eE+.-]'
+        _zjson_window_run
+        value="$REPLY"
+      else
+        boundary=${ZJSON_CHARS[(ib:ZJSON_POS:)[^0-9eE+.-]]}
+        value="${(j::)ZJSON_CHARS[ZJSON_POS,boundary-1]}"
+      fi
       [[ "$value" == (-|)(0|[1-9][0-9]#)(.[0-9]##|)([eE](+|-|)[0-9]##|) ]] || {
         _zjson_fail invalid_number "invalid JSON number"
         return 1
@@ -323,8 +336,14 @@ zjson_next() {
       ZJSON_TOKEN_VALUE="$value"
       ;;
     [tfn])
-      boundary=${ZJSON_CHARS[(ib:ZJSON_POS:)[^[:alpha:]]]}
-      value="${(j::)ZJSON_CHARS[ZJSON_POS,boundary-1]}"
+      if (( _zjson_window_size )); then
+        _zjson_window_find '[^[:alpha:]]'
+        _zjson_window_run
+        value="$REPLY"
+      else
+        boundary=${ZJSON_CHARS[(ib:ZJSON_POS:)[^[:alpha:]]]}
+        value="${(j::)ZJSON_CHARS[ZJSON_POS,boundary-1]}"
+      fi
       ZJSON_POS=$boundary
       case "$value" in
         true|false|null) ZJSON_TOKEN_TYPE="$value"; ZJSON_TOKEN_VALUE="$value" ;;
@@ -396,6 +415,10 @@ zjson_capture_raw_value() {
   setopt nomultibyte
   local -i start=$ZJSON_TOKEN_START end=0
   zjson_discard_value || return 1
+  if (( _zjson_window_size )); then
+    REPLY="${ZJSON_SOURCE[start,_zjson_previous_end]}"
+    return 0
+  fi
   end=$(( ZJSON_TOKEN_START - 1 ))
   while (( end >= start )) && [[ "${ZJSON_CHARS[end]}" == [$' \t\r\n'] ]]; do (( end-- )); done
   (( end >= start )) && REPLY="${(j::)ZJSON_CHARS[start,end]}" || REPLY=""

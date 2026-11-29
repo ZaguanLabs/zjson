@@ -7,7 +7,8 @@ zjson_with_context() {
   emulate -L zsh
   (( $# )) || return 2
   local ZJSON_SOURCE="$ZJSON_SOURCE"
-  local _zjson_context_source="$ZJSON_SOURCE"
+  local _zjson_context_source=""
+  (( ${#ZJSON_CHARS} )) && _zjson_context_source="$ZJSON_SOURCE"
   local -i ZJSON_POS=$ZJSON_POS ZJSON_LEN=$ZJSON_LEN ZJSON_TOKEN_START=$ZJSON_TOKEN_START
   local ZJSON_TOKEN_TYPE="$ZJSON_TOKEN_TYPE" ZJSON_TOKEN_VALUE="$ZJSON_TOKEN_VALUE"
   local ZJSON_ERROR="$ZJSON_ERROR" ZJSON_ERROR_CODE="$ZJSON_ERROR_CODE"

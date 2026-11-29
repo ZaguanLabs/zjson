@@ -248,11 +248,15 @@ strings; it is not a canonicalization algorithm.
   JSON control characters. It is a text encoder, not a lossless binary codec.
 - Zsh scalars can retain NUL; the library preserves it through `\u0000`. External
   process arguments cannot carry NUL.
-- Container nesting is limited to 128. Parsing holds the complete source and a
-  byte array in memory. It is intended for shell-sized documents, not streaming
-  large datasets; input size has no separate hard cap. Successful
-  whole-document operations release the byte array after reaching EOF; the
-  tokenizer is already unusable until the next `zjson_begin`.
+- Container nesting is limited to 128. All parsers hold the complete source in
+  memory. For documents larger than 32 KiB, `zjson_get` uses bounded byte
+  windows and validates skipped strings without building their decoded values.
+  It still checks the entire document, including siblings after a match. Keys
+  on the requested path and the selected result can require space proportional
+  to their length.
+- The token API, `zjson_get_multi`, and other parsers use a full byte array.
+  Successful whole-document operations release the array at EOF. Start a new
+  tokenizer with `zjson_begin` before reading more tokens.
 - There is one shared tokenizer state. Calls preserve shell options and locale,
   but replace the documented `ZJSON_*` results. Reserve `ZJSON_*`, `zjson_*`, and
   `_zjson_*` names for the library. `REPLY` follows Zsh's caller-local output

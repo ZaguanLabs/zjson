@@ -130,3 +130,86 @@ assert_get_error() {
   assert_eq trailing_comma "$ZJSON_ERROR_CODE" 'diagnostics under foreign caller options'
   assert_eq 2 "$ZJSON_ERROR_LINE" 'diagnostics keep LF line counting'
 } || return 1
+
+() {
+  setopt nomultibyte
+  local payload=${(l:1048576::A:):-} first last bad doc prefix
+  local -i offset
+  for bad in '' '\q' $'\xff'; do
+    first='{"id":"ok","data":"'$payload$bad'"}'
+    last='{"data":"'$payload$bad'","id":"ok"}'
+    for doc in "$first" "$last"; do
+      case $bad in
+        '') assert_get ok string "$doc" /id '1 MiB skipped sibling' ;;
+        *)
+          local code=invalid_escape
+          [[ $bad == $'\xff' ]] && code=invalid_utf8
+          assert_get_error 1 "$code" "$doc" /id 'malformed 1 MiB skipped sibling'
+          prefix=${doc%%"$bad"*}
+          offset=$(( ${#prefix} + 1 ))
+          [[ $code == invalid_escape ]] && (( ++offset ))
+          assert_eq "$offset" "$ZJSON_ERROR_OFFSET" 'absolute offset in skipped sibling'
+          ;;
+      esac
+    done
+  done
+
+  # Place each byte of a surrogate pair on either side of the first window
+  # boundary. Include a NUL escape and JSON punctuation inside the string.
+  local -i i width
+  local pad raw expected
+  for (( i=0; i<=12; ++i )); do
+    width=$(( 32768 - i ))
+    pad=${(l:width:: :):-}
+    raw='"\ud83d\ude00\u0000\"\\/}"'
+    expected=$'\xf0\x9f\x98\x80\0"\\/}'
+    assert_get "$expected" string "$pad$raw " '' 'escaped root crosses window'
+    assert_get ok string "${pad}[$raw,\"ok\"]" /1 'skipped escapes cross window'
+  done
+
+  pad=${(l:32765:: :):-}
+  assert_get 1.00E-025 number "${pad}[1.00E-025]" /0 'split numeric token preserves spelling'
+  assert_get false false "${pad}[false]" /0 'split literal'
+  assert_get_error 1 invalid_number "${pad}[1.2e+]" /0 'split malformed number'
+  assert_get_error 1 invalid_literal "${pad}[falsehood]" /0 'split malformed literal'
+  assert_get_error 1 invalid_escape "${pad}[\"\\q\"]" /0 'split invalid escape'
+  assert_get_error 1 invalid_unicode_escape "${pad}[\"\\u12x4\"]" /0 'split invalid hex group'
+  assert_get_error 1 unescaped_control "${pad}[\"a"$'\0''b"]' /0 'split raw NUL'
+  assert_get_error 1 unterminated_escape "${pad}[\"abc\\" /0 'backslash at EOF'
+  assert_get_error 1 unterminated_string "${pad}[\"abc" /0 'string at EOF'
+  assert_get_error 3 pointer_ambiguous "$pad{\"a\":1,\"\\u0061\":2}" /a 'split duplicate decoded keys'
+  assert_get_error 1 trailing_comma "$pad{\"a\":1,\"a\":2,\"b\":[0,]}" /a 'malformed suffix overrides ambiguity'
+
+  # End a 512-byte escape fragment immediately before a low surrogate.
+  # The second case has a literal backslash followed by the text uD83D.
+  pad=${(l:504::A:):-}
+  prefix=${(l:32768:: :):-}
+  assert_get $'\n'"${pad}😀" string "$prefix\"\\n${pad}\\uD83D\\uDE00\"" '' 'pair across escape fragments'
+  pad=${(l:503::A:):-}
+  assert_get $'\n'"${pad}"'\uD83D�' string "$prefix\"\\n${pad}\\\\uD83D\\uDE00\"" '' 'literal before low surrogate across fragments'
+
+  local escaped='\n\t\\\"\/\b\f\r\u0041\ud83d\ude00'
+  for i in {1..11}; do escaped+="$escaped"; done
+  assert_get ok string "[\"$escaped\",\"ok\"]" /1 'escape-heavy skipped sibling'
+  assert_get_error 1 invalid_escape "[\"ok\",\"$escaped\\q\"]" /0 'invalid escape after escaped runs'
+  assert_get_error 1 unescaped_control "[\"ok\",\"$escaped"$'\t''"]' /0 'control after escaped runs'
+
+  raw='[ 1.00e+2, {"str":"\u0000"} ]'
+  assert_get "$raw" '[' "{\"keep\": $raw$prefix$prefix,\"tail\":false}" /keep 'raw result before long whitespace'
+  assert_get ok string "{\"$payload\":0,\"id\":\"ok\"}" /id 'key spans multiple windows'
+  assert_get "$payload" string "[\"$payload\"]" /0 'selected string spans multiple windows'
+  for (( i=1; i<=3; ++i )); do
+    width=$(( 32768 - i - 1 ))
+    pad=${(l:width::A:):-}
+    assert_get "${pad}😀" string "\"${pad}😀\"" '' 'UTF-8 character spans validation windows'
+    assert_get_error 1 invalid_utf8 "\"$pad"$'\xf0\x9f\x98''Zxxxx"' '' 'truncated UTF-8 across windows'
+    assert_eq "$(( width + 2 ))" "$ZJSON_ERROR_OFFSET" 'malformed UTF-8 leader offset'
+  done
+
+  zjson_get "[\"$payload\"]" /missing
+  zjson_with_context zjson_get '["nested"]' /0
+  assert_eq 0 "${#ZJSON_CHARS}" 'context keeps failed large lookup buffer empty'
+  zjson_get "[0,\"$payload\"]" /0
+  zjson_with_context zjson_get '["nested"]' /0
+  assert_eq 0 "${#ZJSON_CHARS}" 'context keeps released large lookup buffer empty'
+} || return 1
