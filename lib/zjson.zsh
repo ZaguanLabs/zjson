@@ -2,7 +2,7 @@
 # Extracted and adapted from zcoder.zsh/lib/json.zsh; see docs/origin.md.
 # Internal implementation. Source ../zjson.zsh for option-safe loading.
 
-typeset -g ZJSON_VERSION=0.2.1
+typeset -g ZJSON_VERSION=0.2.2
 typeset -g ZJSON_SOURCE="" ZJSON_TOKEN_TYPE="" ZJSON_TOKEN_VALUE="" ZJSON_ERROR=""
 typeset -ga ZJSON_CHARS=() ZJSON_ARRAY=() ZJSON_ARRAY_TYPES=() ZJSON_OBJECT_KEYS=() ZJSON_OBJECT_DUPLICATE_KEYS=()
 typeset -gA ZJSON_OBJECT=() ZJSON_OBJECT_TYPES=()
