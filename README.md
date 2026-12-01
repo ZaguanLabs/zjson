@@ -7,7 +7,7 @@ arrays. No jq, Python, external commands, third-party modules, or build step is
 required. The library uses Zsh builtins and parameter expansion only.
 
 This is the first standalone extraction of the JSON core from
-[`zcoder.zsh`](docs/origin.md), with a new `zjson_` API. Version 0.2.2 is a
+[`zcoder.zsh`](docs/origin.md), with a new `zjson_` API. Version 0.3.0 is a
 development release; the API may evolve. **Zsh 5.8 and newer are supported.**
 The release test matrix runs actual Zsh 5.8 and 5.9.2 on Linux, in both C and
 C.UTF-8 locales, with the correctness suite's command path empty.
@@ -52,6 +52,8 @@ Run the self-contained example with `zsh -f examples/basic.zsh`.
 | `zjson_parse "$json"` | Return the root in `REPLY` and `ZJSON_TYPE`. |
 | `zjson_parse_object "$json"` | Populate `ZJSON_OBJECT` and `ZJSON_OBJECT_TYPES`. |
 | `zjson_parse_array "$json"` | Populate `ZJSON_ARRAY` and `ZJSON_ARRAY_TYPES`. |
+| `zjson_parse_document "$json"` | Validate and index a document for repeated reads. |
+| `zjson_document_get [segment ...]` | Read an indexed value into `REPLY`, `ZJSON_TYPE`, and `ZJSON_DOCUMENT_SIZE`. |
 | `zjson_get "$json" "$pointer"` | Resolve a JSON Pointer into `REPLY` and `ZJSON_TYPE`. |
 | `zjson_get_multi "$json" "$pointer"...` | Resolve multiple Pointers in one pass into `ZJSON_RESULTS` and `ZJSON_TYPES`. |
 | `zjson_each_object "$json" callback args...` | Invoke `callback key value type args...` for each object member. |
@@ -74,7 +76,8 @@ callback arguments. Encode functions take either a value and type tag or no
 arguments and read their published decoder results. Status is `0` for success,
 `1` for invalid JSON, or `2` for incorrect arguments. Pointer lookup also uses
 `2` for invalid Pointer syntax and `3` when a valid Pointer cannot resolve a
-value.
+value. Indexed document reads return `3` for a missing child or an unavailable
+document.
 `ZJSON_ERROR` contains a diagnostic on failure. Object/array results and lookup
 results are published only after the entire document succeeds; their respective
 outputs are cleared on failure.
@@ -159,6 +162,47 @@ match any requested Pointer. Results and types are published in argument order
 only when every Pointer resolves; any resolution failure clears both arrays and
 returns `3`. The diagnostic describes the first unresolved Pointer in argument
 order.
+
+### Reading nested records
+
+Use `zjson_parse_document` when you need several fields from each element of a
+nested array. It validates the whole input, including unused fields, and builds
+an index during the same token walk. Each argument to `zjson_document_get` is
+one literal key or **1-based** array index. With no arguments it reads the root.
+Pass an empty argument to select an empty key. Keys containing `/` or `~` need
+no escaping. Array indexes use decimal spelling without leading zeros.
+
+```zsh
+read_models() {
+  local REPLY name
+  local -i i count
+  zjson_parse_document "$1" || return 1
+  zjson_document_get result data && [[ $ZJSON_TYPE == '[' ]] || return 1
+  count=$ZJSON_DOCUMENT_SIZE
+  for (( i=1; i<=count; ++i )); do
+    zjson_document_get result data "$i" hidden || return 1
+    [[ $ZJSON_TYPE == true ]] && continue
+    zjson_document_get result data "$i" model && [[ $ZJSON_TYPE == string ]] || return 1
+    name=$REPLY
+    zjson_document_get result data "$i" supportedReasoningEfforts && [[ $ZJSON_TYPE == '[' ]] || return 1
+    print -r -- "$name" "$REPLY"
+  done
+}
+```
+
+Reads return the same decoded scalars, type tags, and original container text
+as the object and array decoders. `ZJSON_DOCUMENT_SIZE` counts array elements
+or unique object members and is zero for a scalar. Repeated keys select the
+last value, including its entire subtree. Reading an absent `id` returns
+status 3, while reading `"id":null` succeeds with type `null`.
+
+The index retains the source text, decoded scalars, and one entry per value.
+Container text is sliced from the source on lookup. Other parser calls leave
+the index available. Each `zjson_parse_document` call replaces it, including
+calls inside `zjson_with_context`. A failed parse invalidates it. A failed
+lookup clears `REPLY`, `ZJSON_TYPE`, and `ZJSON_DOCUMENT_SIZE` and returns 3.
+Check `ZJSON_ERROR_CODE` for `document_not_found` (missing child) or
+`document_unavailable` (no successfully parsed document).
 
 ### Iteration
 

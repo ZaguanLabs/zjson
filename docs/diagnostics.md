@@ -32,6 +32,8 @@ location applies.
 | `trailing_comma` | 1 | Closing bracket/brace immediately after a comma. |
 | `trailing_content` | 1 | First extra token after a complete root value. |
 | `nesting_limit` | 1 | Opening bracket/brace of the 129th nested container. |
+| `document_unavailable` | 3 | No parsed document is available. No JSON location. |
+| `document_not_found` | 3 | A segment has no matching child. Location is the parent value in the indexed source. |
 | `pointer_syntax` | 2 | Invalid UTF-8, prefix, or `~` escape in a Pointer; no JSON location. |
 | `pointer_not_found` | 3 | Missing member/index, including array `-`; containing object/array. |
 | `pointer_index` | 3 | Pointer segment is not a permitted array index; containing array. |

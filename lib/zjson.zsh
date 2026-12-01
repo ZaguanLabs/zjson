@@ -2,7 +2,7 @@
 # Extracted and adapted from zcoder.zsh/lib/json.zsh; see docs/origin.md.
 # Internal implementation. Source ../zjson.zsh for option-safe loading.
 
-typeset -g ZJSON_VERSION=0.2.2
+typeset -g ZJSON_VERSION=0.3.0
 typeset -g ZJSON_SOURCE="" ZJSON_TOKEN_TYPE="" ZJSON_TOKEN_VALUE="" ZJSON_ERROR=""
 typeset -ga ZJSON_CHARS=() ZJSON_ARRAY=() ZJSON_ARRAY_TYPES=() ZJSON_OBJECT_KEYS=() ZJSON_OBJECT_DUPLICATE_KEYS=()
 typeset -gA ZJSON_OBJECT=() ZJSON_OBJECT_TYPES=()
@@ -354,57 +354,51 @@ zjson_next() {
   esac
 }
 
-# Advance over a complete JSON value without rebuilding it. This is useful for
-# large protocol envelopes where the caller only needs one top-level member.
+# Consume the children, leaving the closing token current for source capture.
+# The consumer receives a literal object key or a native 1-based array index.
+_zjson_walk_container() {
+  local consumer=$1 kind=$ZJSON_TOKEN_TYPE close=']' key=''
+  local -i index=0 _zjson_depth=$(( ${_zjson_depth:-0} + 1 ))
+  (( _zjson_depth <= 128 )) || { _zjson_fail nesting_limit "JSON nesting exceeds 128 containers"; return 1; }
+  [[ $kind == '{' ]] && close='}'
+  zjson_next || return 1
+  while [[ $ZJSON_TOKEN_TYPE != "$close" ]]; do
+    if [[ $kind == '{' ]]; then
+      [[ $ZJSON_TOKEN_TYPE == string ]] || { _zjson_fail expected_key "expected object key"; return 1; }
+      key=$ZJSON_TOKEN_VALUE
+      zjson_next || return 1
+      [[ $ZJSON_TOKEN_TYPE == ':' ]] || { _zjson_fail expected_colon "expected colon"; return 1; }
+      zjson_next || return 1
+    else
+      key=$(( ++index ))
+    fi
+    "$consumer" "$key" || return 1
+    if [[ $ZJSON_TOKEN_TYPE == ',' ]]; then
+      zjson_next || return 1
+      [[ $ZJSON_TOKEN_TYPE != "$close" ]] || { _zjson_fail trailing_comma "trailing comma in JSON container"; return 1; }
+    elif [[ $ZJSON_TOKEN_TYPE != "$close" ]]; then
+      if [[ $kind == '{' ]]; then
+        _zjson_fail expected_object_separator "expected comma or closing brace"
+      else
+        _zjson_fail expected_array_separator "expected comma or closing bracket"
+      fi
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Advance over a complete JSON value without rebuilding it.
 zjson_discard_value() {
   emulate -L zsh
   setopt nomultibyte
   [[ -z "$ZJSON_ERROR" ]] || return 1
-  local -i _zjson_depth=${_zjson_depth:-0}
-  if [[ "$ZJSON_TOKEN_TYPE" == '[' || "$ZJSON_TOKEN_TYPE" == '{' ]]; then
-    (( ++_zjson_depth <= 128 )) || { _zjson_fail nesting_limit "JSON nesting exceeds 128 containers"; return 1; }
-  fi
-  case "$ZJSON_TOKEN_TYPE" in
-    string|number|true|false|null)
-      zjson_next || return 1
-      ;;
-    '[')
-      zjson_next || return 1
-      while [[ "$ZJSON_TOKEN_TYPE" != ']' ]]; do
-        zjson_discard_value || return 1
-        if [[ "$ZJSON_TOKEN_TYPE" == ',' ]]; then
-          zjson_next || return 1
-          [[ "$ZJSON_TOKEN_TYPE" != ']' ]] || { _zjson_fail trailing_comma "trailing comma in JSON container"; return 1; }
-        elif [[ "$ZJSON_TOKEN_TYPE" != ']' ]]; then
-          _zjson_fail expected_array_separator "expected comma or closing bracket"
-          return 1
-        fi
-      done
-      zjson_next || return 1
-      ;;
-    '{')
-      zjson_next || return 1
-      while [[ "$ZJSON_TOKEN_TYPE" != '}' ]]; do
-        [[ "$ZJSON_TOKEN_TYPE" == string ]] || { _zjson_fail expected_key "expected object key"; return 1; }
-        zjson_next || return 1
-        [[ "$ZJSON_TOKEN_TYPE" == ':' ]] || { _zjson_fail expected_colon "expected colon"; return 1; }
-        zjson_next || return 1
-        zjson_discard_value || return 1
-        if [[ "$ZJSON_TOKEN_TYPE" == ',' ]]; then
-          zjson_next || return 1
-          [[ "$ZJSON_TOKEN_TYPE" != '}' ]] || { _zjson_fail trailing_comma "trailing comma in JSON container"; return 1; }
-        elif [[ "$ZJSON_TOKEN_TYPE" != '}' ]]; then
-          _zjson_fail expected_object_separator "expected comma or closing brace"
-          return 1
-        fi
-      done
-      zjson_next || return 1
-      ;;
-    *)
-      _zjson_fail expected_value "expected JSON value"
-      return 1
-      ;;
+  case $ZJSON_TOKEN_TYPE in
+    string|number|true|false|null) ;;
+    '['|'{') _zjson_walk_container zjson_discard_value || return 1 ;;
+    *) _zjson_fail expected_value "expected JSON value"; return 1 ;;
   esac
+  zjson_next
 }
 
 # Preserve the exact source slice for a value while using the tokenizer only

@@ -40,6 +40,24 @@ ZJSON_BENCH_ROOT=/path/to/other/zjson ZJSON_BENCH_LABEL=other-checkout \
 `ZJSON_BENCH_ROOT` is sourced as library code. `ZJSON_BENCH_LABEL` labels the
 output. Lookup is omitted when the selected library does not provide `zjson_get`.
 
+## Nested catalog projection
+
+`benchmarks/run.zsh` also compares both ways of reading a 16-model response
+(3,575 bytes). Each path reads the ID and cursor, collects three scalar fields
+per row, walks the input modalities and service tiers, and keeps the selected
+model's reasoning-effort array as source text. The runner compares every
+returned type and value before timing. Each timed sample starts with the JSON
+text and includes all parsing and lookups.
+
+| Path | Minimum | Median | Maximum |
+| --- | ---: | ---: | ---: |
+| Repeated object and array parsing | 109.604 ms | 110.034 ms | 111.694 ms |
+| Parsed document and indexed reads | 31.180 ms | 31.381 ms | 31.801 ms |
+
+Seven warm samples per path on Linux x86-64, Zsh 5.9.2, C.UTF-8. The indexed
+path was 3.5× faster on this fixture. These timings cover the in-process
+projection only.
+
 ## String-scanner comparison, 2026-09-12
 
 Five samples after one warm-up, Zsh 5.9.2, Linux x86-64, C.UTF-8, on the same

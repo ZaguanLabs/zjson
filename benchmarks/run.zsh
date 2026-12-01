@@ -98,3 +98,6 @@ bench envelope bench_encode_object "$document" || exit 1
 if (( $+functions[zjson_get] )); then
   bench envelope zjson_get "$document" /result/name || exit 1
 fi
+if (( $+functions[zjson_parse_document] )); then
+  source "${0:A:h}/catalog.zsh" || exit 1
+fi
