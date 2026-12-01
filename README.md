@@ -7,7 +7,7 @@ arrays. No jq, Python, external commands, third-party modules, or build step is
 required. The library uses Zsh builtins and parameter expansion only.
 
 This is the first standalone extraction of the JSON core from
-[`zcoder.zsh`](docs/origin.md), with a new `zjson_` API. Version 0.3.0 is a
+[`zcoder.zsh`](docs/origin.md), with a new `zjson_` API. Version 0.3.1 is a
 development release; the API may evolve. **Zsh 5.8 and newer are supported.**
 The release test matrix runs actual Zsh 5.8 and 5.9.2 on Linux, in both C and
 C.UTF-8 locales, with the correctness suite's command path empty.
@@ -196,8 +196,10 @@ or unique object members and is zero for a scalar. Repeated keys select the
 last value, including its entire subtree. Reading an absent `id` returns
 status 3, while reading `"id":null` succeeds with type `null`.
 
-The index retains the source text, decoded scalars, and one entry per value.
-Container text is sliced from the source on lookup. Other parser calls leave
+The index retains the source text and one entry per value. Container text is
+sliced from the source on lookup. For documents larger than 32 KiB, the scanner
+validates strings in bounded blocks and defers decoding long or escaped string
+values until a read requests them. Other parser calls leave
 the index available. Each `zjson_parse_document` call replaces it, including
 calls inside `zjson_with_context`. A failed parse invalidates it. A failed
 lookup clears `REPLY`, `ZJSON_TYPE`, and `ZJSON_DOCUMENT_SIZE` and returns 3.
@@ -293,12 +295,13 @@ strings; it is not a canonicalization algorithm.
 - Zsh scalars can retain NUL; the library preserves it through `\u0000`. External
   process arguments cannot carry NUL.
 - Container nesting is limited to 128. All parsers hold the complete source in
-  memory. For documents larger than 32 KiB, `zjson_get` uses bounded byte
-  windows and validates skipped strings without building their decoded values.
-  It still checks the entire document, including siblings after a match. Keys
-  on the requested path and the selected result can require space proportional
-  to their length.
-- The token API, `zjson_get_multi`, and other parsers use a full byte array.
+  memory. For documents larger than 32 KiB, `zjson_get` and
+  `zjson_parse_document` scan in bounded blocks and validate strings without
+  decoding unrequested string values. Both check the entire document.
+  Decoding keys and requested string values can require space proportional to
+  their length. The document index also uses space proportional to the number
+  of values.
+- The token API, `zjson_get_multi`, and the other parsers use a full byte array.
   Successful whole-document operations release the array at EOF. Start a new
   tokenizer with `zjson_begin` before reading more tokens.
 - There is one shared tokenizer state. Calls preserve shell options and locale,

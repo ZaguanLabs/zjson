@@ -131,3 +131,83 @@ assert_ok $? 'building and reading the index uses one tokenizer pass'
   assert_eq "$before" "$-" 'document APIs preserve options'
   assert_eq 'caller caller caller' "$key $edge $node" 'document APIs preserve caller locals'
 } || return 1
+
+# Repeated misses reuse location data even when the caller moves backwards.
+() {
+  zjson_parse_document $'{\n"first":{"é":[]}, "second":{"x":[]}\n}' || return 1
+  zjson_document_get first missing
+  assert_eq '11 2 9' "$ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN" 'first miss location'
+  zjson_document_get first é missing
+  assert_eq '17 2 15' "$ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN" 'UTF-8 counts as bytes'
+  zjson_document_get second x missing
+  assert_eq '36 2 34' "$ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN" 'forward miss location'
+  zjson_document_get first missing
+  assert_eq '11 2 9' "$ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN" 'backward miss location'
+} || return 1
+
+# Exercise the large-document scanner through the same public index API.
+() {
+  setopt nomultibyte
+  local pad=${(pl:33000::A:):-} wire raw bad diagnostic
+  raw='"'${pad}'\n\\"'
+  wire='{"result":{"data":[{"slug":"first","skip":'${raw}',"window":-0.125E+99,"flag":false},'
+  wire+='{"slug":"second","\u0073lug":"two\u0000\ud83d\ude00","window":null,"flag":true,"quote":"before\"after"},'
+  wire+='{"slug":"last","window":"","options":[ { "key": "value" } ],"":"empty key"}]}}'
+  zjson_parse_document "$wire" || return 1
+  assert_eq 0 "${#ZJSON_CHARS}" 'large index releases its scanner buffers'
+  zjson_validate 'false' || return 1
+  assert_document_value -0.125E+99 number result data 1 window
+  assert_document_value false false result data 1 flag
+  assert_document_value $'two\0\xf0\x9f\x98\x80' string result data 2 slug
+  assert_document_value null null result data 2 window
+  assert_document_value true true result data 2 flag
+  assert_document_value 'before"after' string result data 2 quote
+  assert_document_value last string result data 3 slug
+  assert_document_value '' string result data 3 window
+  assert_document_value '[ { "key": "value" } ]' '[' result data 3 options
+  assert_document_value 'empty key' string result data 3 ''
+  assert_document_value "$pad"$'\n\\' string result data 1 skip
+  zjson_document_get result data 3 flag
+  assert_eq 3 $? 'large index distinguishes absence from empty and null'
+  zjson_document_get result data
+  assert_eq 3 "$ZJSON_DOCUMENT_SIZE" 'large index retains source row order and count'
+
+  for bad in '"\q"' '"\u01x3"' $'"\t"' $'"\0"' $'"\xc0\xaf"' $'"\xed\xa0\x80"' \
+             '"unterminated\"' '[1,]' 'null false' '01'; do
+    wire='{"pad":"'${pad}'","id":7,"skipped":'${bad}'}'
+    zjson_validate "$wire"
+    assert_eq 1 $? 'baseline rejects bad large record'
+    diagnostic="$ZJSON_ERROR_CODE $ZJSON_ERROR_OFFSET"
+    zjson_parse_document "$wire"
+    assert_eq 1 $? 'large index rejects a malformed skipped value'
+    assert_eq "$diagnostic" "$ZJSON_ERROR_CODE $ZJSON_ERROR_OFFSET" 'large-index error code and byte offset'
+    zjson_document_get id
+    assert_eq 3 $? 'large parse failure invalidates the index'
+  done
+
+  wire='{"pad":"'${pad}'","id":7} []'
+  zjson_parse_document "$wire"
+  assert_eq 1 $? 'large index rejects trailing content'
+  assert_eq trailing_content "$ZJSON_ERROR_CODE" 'large-index trailing-content diagnostic'
+  wire='{"pad":"'${pad}'","first":[1,],"last":"'$'\xff''"}'
+  zjson_parse_document "$wire"
+  assert_eq 1 $? 'large index rejects malformed encoding after a syntax error'
+  assert_eq invalid_utf8 "$ZJSON_ERROR_CODE" 'large-index UTF-8 diagnostic takes precedence'
+
+  # Exercise the UTF-8 read edge, the quote frame edge, and the structural
+  # fallback when the long input does not contain quotes.
+  local -i width
+  for width in 8190 65531 65533 65535 65536 65537; do
+    pad=${(pl:$width::B:):-}
+    raw='"'${pad}$'\xf0\x9f\x98\x80''\"\ud83d\ude00"'
+    wire='['${raw}',"last"]'
+    (( width > 8190 )) || wire+=$'\n'${(pl:25000:: :):-}
+    zjson_parse_document "$wire" || return 1
+    assert_document_value "$pad"$'\xf0\x9f\x98\x80"\xf0\x9f\x98\x80' string 1
+    assert_document_value last string 2
+  done
+  local digits=${(pl:65540::9:):-}
+  zjson_parse_document "[$digits,\"s\\t\"]" || return 1
+  assert_document_value "$digits" number 1
+  assert_document_value $'s\t' string 2
+} || return 1

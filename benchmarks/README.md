@@ -58,6 +58,38 @@ Seven warm samples per path on Linux x86-64, Zsh 5.9.2, C.UTF-8. The indexed
 path was 3.5× faster on this fixture. These timings cover the in-process
 projection only.
 
+## Large model catalog projection
+
+`benchmarks/large-catalog.zsh` reproduces Podex's synthetic 40-model catalog
+and accepts an optional path to a Codex catalog. It runs one operation per
+process. `point` looks up the first context window with a JSON Pointer.
+`index` builds an index and reads that same value. `project` builds an index
+and reads each model's slug, context window, effective window percentage, and
+auto-compaction limit in row order. An empty type marks an absent field.
+
+| Fixture | Operation | 0.3.0 median | 0.3.1 median | 0.3.0 peak RSS | 0.3.1 peak RSS |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Synthetic, 681,883 bytes | Index and first read | 143.42 ms | 25.12 ms | 69.8 MiB | 13.0 MiB |
+| Synthetic | Four-field projection | 247.00 ms | 30.46 ms | 69.7 MiB | 13.0 MiB |
+| Codex reference, 667,892 bytes | Index and first read | 211.80 ms | 142.46 ms | 67.7 MiB | 12.1 MiB |
+| Codex reference | Four-field projection | 255.61 ms | 149.47 ms | 67.7 MiB | 12.1 MiB |
+| Local Codex cache, 604,514 bytes | Four-field projection | 205.62 ms | 118.27 ms | 61.6 MiB | 11.6 MiB |
+
+Medians are from seven fresh processes per case on Linux x86-64 using psh
+1.0.0-rc6 build `59e6486ba99c` and `LC_ALL=C.UTF-8`. Timing begins after
+the fixture is loaded or constructed. GNU time measures peak RSS for the
+whole process. Loading the reference file strips its final LF, as in Podex.
+The 0.3.0 single-Pointer lookup used 14.7 MiB on the synthetic catalog and
+13.9 MiB on the reference. Both full projections remain above the requested
+25 ms target.
+
+```sh
+LC_ALL=C.UTF-8 /usr/bin/time -f '%M KiB' psh -f benchmarks/large-catalog.zsh project
+LC_ALL=C.UTF-8 /usr/bin/time -f '%M KiB' psh -f benchmarks/large-catalog.zsh project /path/to/models.json
+```
+
+Set `ZJSON_BENCH_ROOT` to a trusted 0.3.0 checkout to repeat the baseline.
+
 ## String-scanner comparison, 2026-09-12
 
 Five samples after one warm-up, Zsh 5.9.2, Linux x86-64, C.UTF-8, on the same
