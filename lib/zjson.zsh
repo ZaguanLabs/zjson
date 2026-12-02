@@ -2,7 +2,7 @@
 # Extracted and adapted from zcoder.zsh/lib/json.zsh; see docs/origin.md.
 # Internal implementation. Source ../zjson.zsh for option-safe loading.
 
-typeset -g ZJSON_VERSION=0.3.1
+typeset -g ZJSON_VERSION=0.3.2
 typeset -g ZJSON_SOURCE="" ZJSON_TOKEN_TYPE="" ZJSON_TOKEN_VALUE="" ZJSON_ERROR=""
 typeset -ga ZJSON_CHARS=() ZJSON_ARRAY=() ZJSON_ARRAY_TYPES=() ZJSON_OBJECT_KEYS=() ZJSON_OBJECT_DUPLICATE_KEYS=()
 typeset -gA ZJSON_OBJECT=() ZJSON_OBJECT_TYPES=()
@@ -357,28 +357,25 @@ zjson_next() {
 
 # Consume the children, leaving the closing token current for source capture.
 # The consumer receives a literal object key or a native 1-based array index.
-# An alternate scanner can supply its next-token and key-decoding functions.
 _zjson_walk_container() {
   local consumer=$1 kind=$ZJSON_TOKEN_TYPE close=']' key=''
-  local next=${2:-zjson_next} decode_key=${3:-}
   local -i index=0 _zjson_depth=$(( ${_zjson_depth:-0} + 1 ))
   (( _zjson_depth <= 128 )) || { _zjson_fail nesting_limit "JSON nesting exceeds 128 containers"; return 1; }
   [[ $kind == '{' ]] && close='}'
-  "$next" || return 1
+  zjson_next || return 1
   while [[ $ZJSON_TOKEN_TYPE != "$close" ]]; do
     if [[ $kind == '{' ]]; then
       [[ $ZJSON_TOKEN_TYPE == string ]] || { _zjson_fail expected_key "expected object key"; return 1; }
-      [[ -z $decode_key ]] || "$decode_key" || return 1
       key=$ZJSON_TOKEN_VALUE
-      "$next" || return 1
+      zjson_next || return 1
       [[ $ZJSON_TOKEN_TYPE == ':' ]] || { _zjson_fail expected_colon "expected colon"; return 1; }
-      "$next" || return 1
+      zjson_next || return 1
     else
       key=$(( ++index ))
     fi
     "$consumer" "$key" || return 1
     if [[ $ZJSON_TOKEN_TYPE == ',' ]]; then
-      "$next" || return 1
+      zjson_next || return 1
       [[ $ZJSON_TOKEN_TYPE != "$close" ]] || { _zjson_fail trailing_comma "trailing comma in JSON container"; return 1; }
     elif [[ $ZJSON_TOKEN_TYPE != "$close" ]]; then
       if [[ $kind == '{' ]]; then

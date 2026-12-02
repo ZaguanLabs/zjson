@@ -211,3 +211,41 @@ assert_ok $? 'building and reading the index uses one tokenizer pass'
   assert_document_value "$digits" number 1
   assert_document_value $'s\t' string 2
 } || return 1
+
+# Fusing separators preserves grammar and byte offsets at frame boundaries.
+() {
+  setopt nomultibyte
+  local pad prefix wire suffix diagnostic
+  local -i width
+  for width in 65524 65525 65526 65527 65528 65529; do
+    pad=${(pl:$width::A:):-}
+    wire='{"pad":"'${pad}$'",\r\n "key" :\t[-0.2E+9, {"x":false}, null]}'
+    zjson_parse_document "$wire" || return 1
+    assert_document_value -0.2E+9 number key 1
+    assert_document_value false false key 2 x
+    assert_document_value null null key 3
+  done
+
+  prefix='{"pad":"'${pad}'"'
+  for suffix in ',"x" "value"}' $',"x"\r\n[0]}' ',"x":1 "y":2}' \
+                ',"x":[1 2]}' ',"x":[1,]}' ',"x":1,}' ',}' ',"x":truefalse}'; do
+    wire=$prefix$suffix
+    zjson_validate "$wire"
+    assert_eq 1 $? 'token walker rejects malformed punctuation'
+    diagnostic="$ZJSON_ERROR_CODE $ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN"
+    zjson_parse_document "$wire"
+    assert_eq 1 $? 'framed walker rejects malformed punctuation'
+    assert_eq "$diagnostic" "$ZJSON_ERROR_CODE $ZJSON_ERROR_OFFSET $ZJSON_ERROR_LINE $ZJSON_ERROR_COLUMN" 'framed punctuation diagnostic'
+  done
+
+  # The same long prefix escapes a quote in each value. The cached prefix
+  # must neither end the string early nor hide a bad escape in its suffix.
+  local fragment=${(pl:640::b:):-}
+  prefix='["'${pad}'","'${fragment}'\"one","'${fragment}'\"'
+  zjson_parse_document "$prefix"'two"]' || return 1
+  assert_document_value "$fragment"'"one' string 2
+  assert_document_value "$fragment"'"two' string 3
+  zjson_parse_document "$prefix"'\q"]'
+  assert_eq 1 $? 'repeated fragment does not hide an invalid escape'
+  assert_eq invalid_escape "$ZJSON_ERROR_CODE" 'invalid continuation after cached fragment'
+} || return 1

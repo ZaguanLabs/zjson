@@ -90,6 +90,31 @@ LC_ALL=C.UTF-8 /usr/bin/time -f '%M KiB' psh -f benchmarks/large-catalog.zsh pro
 
 Set `ZJSON_BENCH_ROOT` to a trusted 0.3.0 checkout to repeat the baseline.
 
+### Retest against 0.3.1
+
+The large-document walker now consumes a separator together with the following
+token and handles short ASCII strings directly. It also reuses validation for
+identical long string fragments and uses smaller source pages.
+
+| Fixture | 0.3.1 projection | 0.3.2 projection | 0.3.1 peak RSS | 0.3.2 peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic catalog | 31.19 ms | 28.52 ms | 12.9 MiB | 11.8 MiB |
+| Codex reference | 160.24 ms | 106.92 ms | 12.0 MiB | 11.4 MiB |
+| Local Codex cache | 124.82 ms | 84.58 ms | 11.5 MiB | 10.7 MiB |
+
+These are medians across 15 fresh processes per case on psh rc6 build
+`160f20872ebf` in `C.UTF-8`, alternating between 0.3.1 and 0.3.2 after
+warmup. The `project` command above measures the parser and
+typed reads after loading the catalog.
+
+An offline Podex terminal fixture separately measured launch to the composer
+with the Codex reference catalog and a 46,168-byte configuration. Across
+60 alternating warm launches per library, native startup p95 fell from
+242.64 ms to 186.69 ms. The two updated batches of 30 reached 190.67 ms and
+184.62 ms p95. The fixture forced native cache loading in a disposable Podex
+copy. Its settings output matched the Python reader with an empty command
+path for the native read.
+
 ## String-scanner comparison, 2026-09-12
 
 Five samples after one warm-up, Zsh 5.9.2, Linux x86-64, C.UTF-8, on the same

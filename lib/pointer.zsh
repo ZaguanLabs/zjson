@@ -38,7 +38,8 @@ _zjson_read_window() {
   local -i first=$1 last=$(( $1 + _zjson_window_size - 1 + ${2:-0} ))
   if (( first <= _zjson_page_base || (last > _zjson_page_end && _zjson_page_end < ZJSON_LEN) )); then
     _zjson_page_base=$(( first - 1 ))
-    _zjson_page="${ZJSON_SOURCE[first,_zjson_page_base+16*_zjson_window_size+3]}"
+    local -i page_size=${_zjson_page_size:-16*_zjson_window_size}
+    _zjson_page="${ZJSON_SOURCE[first,_zjson_page_base+page_size+3]}"
     _zjson_page_end=$(( _zjson_page_base + ${#_zjson_page} ))
   fi
   chunk="${_zjson_page[first-_zjson_page_base,last-_zjson_page_base]}"

@@ -11,6 +11,8 @@ _zjson_index_refill() {
   _zjson_frame=1
   _zjson_frame_end=$(( ZJSON_POS - 1 + ${#chunk} ))
   _zjson_structure=${_zjson_frames[1]}
+  # The absolute start of the next quote or end of this frame.
+  _zjson_structure_end=$(( ZJSON_POS + ${#_zjson_structure} ))
 }
 
 _zjson_index_begin() {
@@ -33,8 +35,8 @@ _zjson_index_validate_source() {
 # ZJSON_POS points just after the opening quote. In a valid raw string part,
 # an odd trailing backslash escapes the quote separating it from the next part.
 _zjson_index_string() {
-  local raw masked
-  local -i start=$ZJSON_POS first_part=1
+  local raw masked cached
+  local -i start=$ZJSON_POS first_part=1 length
   while true; do
     if (( _zjson_frame + 1 >= _zjson_frame_count )); then
       # Realign the frame to the unfinished part before falling back to
@@ -46,30 +48,43 @@ _zjson_index_string() {
       continue
     fi
     raw=${_zjson_frames[++_zjson_frame]}
-    ZJSON_POS=$(( ZJSON_POS + ${#raw} + 1 ))
-    if (( ${#raw} < 1024 )) || [[ $raw != "$_zjson_last_raw" ]]; then
+    length=${#raw}
+    (( ZJSON_POS += length + 1 ))
+    # Repeated instruction fragments can be checked once. A hit matches
+    # every byte, including the backslash that may escape the next quote.
+    cached=''
+    if (( length >= 512 )); then
+      cached=${_zjson_index_valid_parts[$raw]-}
+    fi
+    if [[ -z $cached ]]; then
+      cached=closed
       if [[ $raw == *[\\$'\0'-$'\37'$'\x80'-$'\xff']* ]]; then
         if (( ! _zjson_index_utf8_checked )) &&
            [[ $raw == *[$'\x80'-$'\xff']* ]] && ! _zjson_utf8_valid "$raw"; then
           return 1
         fi
-        # The split consumes backslash pairs in source order. A remaining
-        # backslash must introduce a simple escape. Unicode escapes and
-        # errors use the regular scanner below.
+        # Pair backslashes before testing simple escapes and quote parity.
+        # Unicode escapes and errors fall through to the regular scanner.
         masked="${(pj:aa:)${(@ps:\x5c\x5c:)raw}}"
         [[ $masked != *\\[^\"/bfnrt]* && $masked != *[$'\0'-$'\37']* ]] || break
         if [[ $masked == *'\' ]]; then
-          first_part=0
-          continue
+          cached=escaped
         fi
       fi
-      # Cache only complete parts with an unescaped closing quote.
-      (( ${#raw} >= 1024 )) && _zjson_last_raw=$raw
+      if (( length >= 512 && length + _zjson_index_cache_bytes <= 131072 )); then
+        _zjson_index_valid_parts[$raw]=$cached
+        (( _zjson_index_cache_bytes += length ))
+      fi
+    fi
+    if [[ $cached == escaped ]]; then
+      first_part=0
+      continue
     fi
 
     _zjson_index_raw=''
     (( first_part )) && _zjson_index_raw=$raw
     _zjson_structure=${_zjson_frames[++_zjson_frame]}
+    _zjson_structure_end=$(( ZJSON_POS + ${#_zjson_structure} ))
     return 0
   done
 
@@ -83,13 +98,35 @@ _zjson_index_string() {
   _zjson_index_refill
 }
 
+# An optional separator is part of the grammar, followed by one token. A
+# comma request can also stop at the current container's closing delimiter.
 _zjson_index_next() {
+  if (( $# )); then
+    (( $# == 1 )) || _zjson_index_comma=1
+    if (( ! _zjson_index_window )) && [[ $_zjson_structure == "$1"* ]]; then
+      _zjson_structure=${_zjson_structure##"$1"[$' \t\r\n']#}
+      (( ZJSON_POS = _zjson_structure_end - ${#_zjson_structure} ))
+    else
+      _zjson_index_next || return 1
+      if [[ $ZJSON_TOKEN_TYPE != "$1" ]]; then
+        if [[ $ZJSON_TOKEN_TYPE == "${2:-}" ]]; then
+          _zjson_index_comma=0
+          return 0
+        fi
+        case ${2:-} in
+          '') _zjson_fail expected_colon "expected colon" ;;
+          '}') _zjson_fail expected_object_separator "expected comma or closing brace" ;;
+          ']') _zjson_fail expected_array_separator "expected comma or closing bracket" ;;
+        esac
+        return 1
+      fi
+    fi
+  fi
   if (( _zjson_index_window )); then
     zjson_next
     return
   fi
-  local whitespace=$'[ \t\r\n]' token tail
-  local -i consumed
+  local token
 
   # Refill before reading the last part so a number or literal at the end of
   # a frame is never mistaken for a complete token.
@@ -103,15 +140,14 @@ _zjson_index_next() {
     _zjson_index_validate_source || return 1
     _zjson_index_window=1
     _zjson_index_raw=''
-    _zjson_frames=() _zjson_structure='' _zjson_last_raw=''
+    _zjson_frames=() _zjson_structure='' _zjson_index_valid_parts=()
     _zjson_load_window "$ZJSON_POS"
     zjson_next
     return
   fi
-  if [[ $_zjson_structure == ${~whitespace}* ]]; then
-    tail=${_zjson_structure##${~whitespace}#}
-    (( ZJSON_POS += ${#_zjson_structure} - ${#tail} ))
-    _zjson_structure=$tail
+  if [[ $_zjson_structure == [$' \t\r\n']* ]]; then
+    _zjson_structure=${_zjson_structure##[$' \t\r\n']#}
+    (( ZJSON_POS = _zjson_structure_end - ${#_zjson_structure} ))
   fi
   ZJSON_TOKEN_START=$ZJSON_POS
   ZJSON_TOKEN_VALUE=''
@@ -121,6 +157,17 @@ _zjson_index_next() {
       return 0
     fi
     (( ++ZJSON_POS ))
+    if (( _zjson_frame + 1 < _zjson_frame_count )); then
+      token=${_zjson_frames[_zjson_frame+1]}
+      if (( ${#token} <= 128 )) && [[ $token != *[\\$'\0'-$'\37'$'\x80'-$'\xff']* ]]; then
+        ZJSON_TOKEN_VALUE=$token
+        (( ZJSON_POS += ${#token} + 1, _zjson_frame += 2 ))
+        _zjson_structure=${_zjson_frames[_zjson_frame]}
+        _zjson_structure_end=$(( ZJSON_POS + ${#_zjson_structure} ))
+        ZJSON_TOKEN_TYPE=string
+        return 0
+      fi
+    fi
     _zjson_index_string || return 1
     ZJSON_TOKEN_TYPE=string
     return 0
@@ -152,7 +199,7 @@ _zjson_index_next() {
     *) _zjson_fail unexpected_character "unexpected JSON character at byte $ZJSON_POS"; return 1 ;;
   esac
   ZJSON_TOKEN_VALUE=$token
-  consumed=${#token}
+  local -i consumed=${#token}
   (( ZJSON_POS += consumed ))
   _zjson_structure=${_zjson_structure[consumed+1,-1]}
 }
